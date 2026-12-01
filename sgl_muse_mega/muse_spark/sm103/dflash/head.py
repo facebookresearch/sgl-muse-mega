@@ -15,14 +15,12 @@ fc is output-sharded over the ranks (TP8 1024 columns per rank, 83.9 MB; TP4 204
 multicast to every rank; conv_proj0 (layer 0's attention-conv projection) runs for the anchor row only, 2048 / R of its
 outputs per rank, through the same gather. Its torch math and elementwise order: test/reference/dflash2.py.
 
-The draft head reads W = [the rank's vocab rows of the target lm_head | its rows of W_P] (one tensor map, one pass over
-the blocks: the band fills the shard's last block's pad rows) and the draft block's final rows 1 .. B-1. It streams an
-e4m3 copy of the vocab shard (one fp32 scale per row: half the bytes of the bf16 shard), keeps per CTA and x row the
-top-16 of this e4m3 pre-score, and rescores in bf16 only the survivors: every list entry at or above the ``ksurv``-th
-largest list head. Its candidates are the exact top-16 of the bf16 logits computed in the rescoring's dot order whenever
-every global candidate survives on its rank (the pre-score check: test/kernels/test_dflash_iteration.py);
-``quantize_rows`` builds the pre-score's weight copy. Every rank ends with the same candidates, lattice and drafts (the
-head's cross-rank merge is exact), so nothing is broadcast. verify_accept runs the accept and writes the next
+The draft head runs the lm_head's bf16 persistent GEMM over W = [the rank's vocab rows of the target lm_head | its rows
+of W_P] (one tensor map, one pass over the blocks: the band fills the shard's last block's pad rows) and the draft
+block's final rows 1 .. B-1, keeping per CTA and x row the top-16 of the bf16 logits; one CTA per row merges the lists
+(every entry at or above the 16th largest list head). Its candidates are the exact top-16 of the bf16 logits in the
+MMA's accumulation order. Every rank ends with the same candidates, lattice and drafts (the head's cross-rank merge is
+exact), so nothing is broadcast. verify_accept runs the accept and writes the next
 iteration's step words and feeds. The sampled head (kernels/dflash/sample.cuh) walks the lattice by sampling instead,
 with the same uniforms on every rank, and keeps each slot's probabilities (``q``) and draw (``path``) for the accept.
 """
@@ -165,18 +163,9 @@ class AcceptBuffers:
 
 # ---- the draft head ----
 
-STATE_WORDS = 3 + ROWS
+STATE_WORDS = 3
 # kernels/dflash/tree.cuh kFan: the successors a tree head keeps per lattice row
 TREE_FAN = 4
-
-
-def quantize_rows(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """The pre-score's weight copy: e4m3 rows with one fp32 scale per row (amax / 448), round to nearest even. Returns
-    (uint8 [rows, H], fp32 [rows])."""
-    s = w.float().abs().amax(1) / 448.0
-    s = torch.where(s > 0, s, torch.ones_like(s))
-    q = (w.float() / s[:, None]).to(torch.float8_e4m3fn)
-    return q.view(torch.uint8), s
 
 
 class DraftHeadLib(host.Library):
@@ -184,14 +173,11 @@ class DraftHeadLib(host.Library):
         super().__init__(path)
         d = self.dll
         d.mk_dflash_draft_head_state_words.restype = ctypes.c_int64
-        d.mk_dflash_draft_head_max_survivors.restype = ctypes.c_int64
 
 
 class DraftHead:
-    """The draft head. ``wb``: bf16 [vocab_rank + hproj, H] (the shard, then the W_P band); ``wq`` / ``w_scale``:
-    ``quantize_rows`` of its vocab rows; ``y``: the block's final rows (>= gamma + 1 rows; rows 1 .. gamma read);
-    ``xq``: u8 [gamma, H], y's rows 1 .. gamma in e4m3 with a scale per row (the last draft layer's final norm writes
-    them); ``out``: the head's outputs. ``tree``: (the tree table, the window's rope rows, the rope table) for a tree
+    """The draft head. ``wb``: bf16 [vocab_rank + hproj, H] (the shard, then the W_P band); ``y``: the block's final rows
+    (>= gamma + 1 rows; rows 1 .. gamma read); ``out``: the head's outputs. ``tree``: (the tree table, the window's rope rows, the rope table) for a tree
     head image (kernels/dflash/tree.cuh), which grows the token tree in place of the linear chain. ``sample``: (the
     sampled head image, the sampling words) for ``sample_launch``, the head that samples the walk into ``out.q`` /
     ``out.path`` (kernels/dflash/sample.cuh), bound on the same buffers and words as ``launch``.
@@ -202,36 +188,24 @@ class DraftHead:
         lib: DraftHeadLib,
         mod: host.Module,
         s: HeadShape,
-        ksurv: int,
         wb: torch.Tensor,
-        wq: torch.Tensor,
-        w_scale: torch.Tensor,
         y: torch.Tensor,
         pred_cb: torch.Tensor,
         succ_cb: torch.Tensor,
         words: torch.Tensor,
         group,
         out: HeadOut,
-        xq: torch.Tensor,
         tree: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
         sample: tuple[host.Module, torch.Tensor] | None = None,
     ):
-        assert wb.shape == (s.shard_cols, s.hidden) and wq.shape == (
-            s.vocab_rank,
-            s.hidden,
-        )
-        assert w_scale.shape == (s.vocab_rank,) and y.shape[0] >= s.gamma + 1
+        assert wb.shape == (s.shard_cols, s.hidden) and y.shape[0] >= s.gamma + 1
         device = wb.device
         self.inbox = Symmetric(
             2 * s.ranks * ROWS * inbox_words(s.ranks) * 8, device, group
         )
         self.state = torch.zeros(STATE_WORDS, dtype=torch.int32, device=device)
         self.part = torch.zeros(s.grid * ROWS * TOPK, dtype=torch.int64, device=device)
-        self.max_surv = int(lib.dll.mk_dflash_draft_head_max_survivors())
-        self.resc = torch.zeros(ROWS, self.max_surv, dtype=torch.int64, device=device)
         self.hloc = torch.zeros(ROWS, s.hproj, dtype=torch.bfloat16, device=device)
-        self.xq = xq
-        assert xq.shape == (s.gamma, s.hidden) and xq.dtype == torch.uint8
         self.pick = torch.zeros(s.gamma, TOPK, dtype=torch.int32, device=device)
         self.out = out
         fan = (s.gamma, TOPK, TREE_FAN)
@@ -254,11 +228,8 @@ class DraftHead:
                 module,
                 host.make(
                     "MkDflashDraftHeadBind",
-                    wq=wq,
-                    w_scale=w_scale,
                     wb=wb,
                     y=y,
-                    xq=self.xq,
                     hidden=s.hidden,
                     vocab_rank=s.vocab_rank,
                     hproj=s.hproj,
@@ -267,14 +238,12 @@ class DraftHead:
                     rank=s.rank,
                     ranks=s.ranks,
                     gamma=s.gamma,
-                    ksurv=ksurv,
                     inbox_peer=self.inbox.ptrs,
                     pred_codebook=pred_cb,
                     succ_codebook=succ_cb,
                     words=words,
                     state=self.state,
                     part=self.part,
-                    resc=self.resc,
                     hloc=self.hloc,
                     pick=self.pick,
                     mult=s.mult,

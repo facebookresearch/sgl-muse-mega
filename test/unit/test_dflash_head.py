@@ -8,13 +8,8 @@ The head's shared pieces and the accept:
   (bitwise = the fp64 lattice), the accept and the draft feeds.
 
 The draft head:
-- the rescoring dot's order, modeled lane by lane, is ``warp_dot`` (bitwise) and within fp32 rounding of the fp64 dot;
-- the activation quantizer keeps every value within half an e4m3 step and maps a zero row to zeros;
-- the kernel's selection, modeled step for step (per-CTA e4m3 pre-score lists over the persistent block loop, the
-  survivors at or above the ksurv-th list head, exact rescoring, the rank and global top-16): the survivors hold each
-  rank's pre-score top-ksurv, and the candidates are the exact global top-16 whenever every global candidate survived;
 - the walk over per-predecessor argmax tables is the reference walk (ties and NaNs included);
-- the bind packs the kernel's parameter block (the cubin's layout), its e4m3 tensor maps, and its smem fits (the
+- the bind packs the kernel's parameter block (the cubin's layout), its bf16 tensor maps, and its smem fits (the
   token-tree image with its tree arguments after the post phase's, the sampled image with the walk's).
 
 The sampled step (kernels/dflash/{sample.cuh,kv_sync.cu}; on the device against SGLang's own chain sampling:
@@ -315,114 +310,6 @@ def test_draft_feeds_ref():
     )
     assert torch.equal(f["dcos_sin"][7], cache[47])
     assert f["dkv_len"].tolist() == [48]
-
-
-@pytest.mark.parametrize("hidden", [256, 768])
-def test_warp_dot_order(hidden):
-    g = torch.Generator().manual_seed(hidden)
-    w = (torch.randn(5, hidden, generator=g) * 0.05).to(BF)
-    y = (torch.randn(hidden, generator=g) * 2).to(BF)
-    got = R.warp_dot(w, y)
-    wf, yf = w.float().numpy(), y.float().numpy()
-    for r in range(w.shape[0]):
-        lanes = np.zeros(32, dtype=np.float32)
-        for lane in range(32):
-            acc = np.float32(0)
-            for j in range(lane, hidden // 8, 32):
-                for u in range(8):
-                    acc = np.float32(acc + np.float32(wf[r, 8 * j + u] * yf[8 * j + u]))
-            lanes[lane] = acc
-        for o in (16, 8, 4, 2, 1):
-            lanes = (lanes + lanes[np.arange(32) ^ o]).astype(np.float32)
-        assert np.float32(got[r]) == lanes[0]
-        exact = float((w[r].double() * y.double()).sum())
-        assert (
-            abs(float(got[r]) - exact)
-            <= 1e-5 * (w[r].double().abs() * y.double().abs()).sum()
-        )
-
-
-def test_quantize_y():
-    g = torch.Generator().manual_seed(3)
-    y = (torch.randn(4, 1024, generator=g) * 3).to(BF)
-    y[2] = 0
-    q = R.quantize_y(y).view(torch.float8_e4m3fn).float()
-    a = y.float().abs().amax(1, keepdim=True)
-    deq = q * torch.where(a > 0, a / 448.0, torch.ones_like(a))
-    rel = (deq - y.float()).abs() / y.float().abs().clamp_min(1e-30)
-    big = (
-        y.float().abs() > a * 2**-6
-    )  # e4m3 normals: 3 mantissa bits, half a step <= 2^-4 relative
-    assert float(rel[big].max()) <= 2**-4 + 1e-6
-    assert torch.all(q[2] == 0)
-
-
-def score_keys(s: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
-    """score_key: the fp32 order image << 18 | (2^18 - 1 - id)."""
-    b = s.float().view(torch.int32).to(torch.int64) & 0xFFFFFFFF
-    o = torch.where(b & 0x80000000 != 0, ~b & 0xFFFFFFFF, b | 0x80000000)
-    return (o << head.ID_BITS) | ((1 << head.ID_BITS) - 1 - ids)
-
-
-def cta_lists(keys: torch.Tensor, grid: int) -> list[list[int]]:
-    """One x row: CTA c walks blocks c, c + grid, .. of 64 columns, keeping its top-16 (descending, 0 = empty)."""
-    n = keys.numel()
-    out = []
-    for c in range(grid):
-        cols = [
-            j
-            for b in range(c, (n + 63) // 64, grid)
-            for j in range(b * 64, min(b * 64 + 64, n))
-        ]
-        top = sorted((int(keys[j]) for j in cols), reverse=True)[:16]
-        out.append(top + [0] * (16 - len(top)))
-    return out
-
-
-def survivors(lists: list[list[int]], ksurv: int) -> list[int]:
-    """The kernel's survivors: entries >= the ksurv-th largest list head, lists in CTA order, each list in order."""
-    heads = [lst[0] for lst in lists]
-    thr = sorted(heads, reverse=True)[ksurv - 1] if len(lists) >= ksurv else 0
-    return [
-        k
-        for lst in lists
-        if lst[0] >= thr and lst[0] != 0
-        for k in lst
-        if k >= thr and k != 0
-    ]
-
-
-@pytest.mark.parametrize("noise", [0.0, 0.05, 0.5])
-@pytest.mark.parametrize(
-    "vocab_rank,grid,ranks,ksurv", [(640, 5, 4, 5), (1000, 7, 2, 7), (2048, 16, 8, 16)]
-)
-def test_prescore_model(noise, vocab_rank, grid, ranks, ksurv):
-    g = torch.Generator().manual_seed(vocab_rank + grid)
-    rows = 3
-    logits = (torch.randn(rows, vocab_rank * ranks, generator=g) * 3).to(BF)
-    prescore = logits.float() + torch.randn(logits.shape, generator=g) * noise
-    ids = torch.arange(vocab_rank * ranks)
-    exact = R.keys(R.bf16_bits(logits), ids.expand_as(logits))
-    for t in range(rows):
-        per_rank, surv_ids = [], set()
-        for r in range(ranks):
-            sl = slice(r * vocab_rank, (r + 1) * vocab_rank)
-            sk = score_keys(prescore[t, sl], ids[sl])
-            surv = survivors(cta_lists(sk, grid), ksurv)
-            got = {int(k) for k in R.key_ids(torch.tensor(surv))}
-            # the survivors hold the rank's pre-score top-ksurv
-            assert set(R.key_ids(sk.topk(ksurv).values).tolist()) <= got
-            surv_ids |= got
-            ek = exact[t, sorted(got)]
-            per_rank += ek.topk(min(16, ek.numel())).values.tolist()
-        cand = R.key_ids(torch.tensor(sorted(per_rank, reverse=True)[:16]))
-        ref = R.key_ids(exact[t].topk(16).values)
-        if set(ref.tolist()) <= surv_ids:
-            assert torch.equal(cand, ref)
-        if noise == 0.0:
-            assert (
-                set(ref.tolist()) <= surv_ids
-            )  # an exact pre-score always keeps the top-16
 
 
 @pytest.mark.parametrize("kind", ["normal", "ties", "nan"])
@@ -730,10 +617,9 @@ HEAD_SAMPLE_ONLY = {"samp", "walk_q", "walk_path"}
 
 # the token-tree head image (its tree arguments after the post phase's) and the sampled one (the walk's)
 @pytest.mark.parametrize(
-    "gamma,ksurv,image",
-    [(7, 32, "greedy"), (15, 64, "greedy"), (15, 32, "tree"), (15, 32, "sample")],
+    "gamma,image", [(7, "greedy"), (15, "greedy"), (15, "tree"), (15, "sample")]
 )
-def test_draft_head_block(built, gamma, ksurv, image):
+def test_draft_head_block(built, gamma, image):
     T, paths = built
     tree = image == "tree"
     lib = head.DraftHeadLib(paths["libmk_dflash_draft_head"])
@@ -756,7 +642,6 @@ def test_draft_head_block(built, gamma, ksurv, image):
         rank=s.rank,
         ranks=s.ranks,
         gamma=gamma,
-        ksurv=ksurv,
         mult=s.mult,
         cap=s.cap,
         cos_sin_rows=131088 if tree else 0,
@@ -775,24 +660,26 @@ def test_draft_head_block(built, gamma, ksurv, image):
     )
     prefix = "_ZN2mk6dflash4head10draft_head"
     cubin = paths["dflash_draft_head" + ("" if image == "greedy" else f"_{image}")]
-    ptrs = [f for f in v if f not in ints and f not in zero]
+    # y reaches the block as its row-1 map's base (checked below)
+    ptrs = [f for f in v if f not in ints and f not in zero and f != "y"]
     blob, slots, enc = T.check_block(launch, cubin, prefix, v, ptrs)
+    # the lm_head's operands: W = [the shard | the W_P band] and y rows 1 .. gamma, 64 x 64 / 64 x 16 boxes
     T.expect_map(
         T.map_at(blob, slots, enc, 1),
-        v["wq"],
-        T.U8,
-        (8192, 25256),
-        (128, 64),
-        (8192,),
+        v["wb"],
+        T.BF16,
+        (8192, 25256 + 32),
+        (64, 64),
+        (8192 * 2,),
         T.SW128,
     )
     T.expect_map(
         T.map_at(blob, slots, enc, 2),
-        v["xq"],
-        T.U8,
+        v["y"] + 8192 * 2,
+        T.BF16,
         (8192, gamma),
-        (128, 16),
-        (8192,),
+        (64, 16),
+        (8192 * 2,),
         T.SW128,
     )
     i = launch.info()

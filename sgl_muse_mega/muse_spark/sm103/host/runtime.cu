@@ -1604,9 +1604,6 @@ void pack(const MkDflashLayerBind* b, Prm& p) {
     p.rank = uint32_t(b->rank);
     p.phase_offset = uint32_t(b->phase_offset);
     p.diag = ptr<uint64_t>(b->diag);
-    // the last layer (its rows end at the final norm) writes the draft head's xq rows
-    MKH_REQUIRE(MK_DFLASH_PROG != kProgTail || (b->xq != 0 && b->xq % 16 == 0), "the last layer's xq rows");
-    p.xq = ptr<uint8_t>(b->xq);
     if constexpr (kAttnImage) {
         constexpr uint32_t kCombine = Shape<kB>::kCombineCtas;
         MKH_REQUIRE(b->attn_q != 0 && b->attn_q_stride >= int64_t(kXRow) * 2 && b->attn_q_stride % 16 == 0,
@@ -1667,12 +1664,12 @@ MKH_API int mk_dflash_layer_bind(MkModule* module, const MkDflashLayerBind* b, M
 
 namespace {
 
-using mkh::check;
 using mkh::ptr;
+using mkh::dflash::bf16_map;
 namespace dfl = mk::dflash;
 namespace dh = mk::dflash::head;
 
-constexpr unsigned kSmem = mk::dense_persist_smem_layout(dh::kRows, mk::cfg::kPack, mk::cfg::kStages, false).size;
+constexpr unsigned kSmem = mk::dense_persist_smem_layout(dh::kRows, mk::cfg::kPack, mk::cfg::kStages).size;
 static_assert(sizeof(dh::PostSmem) <= kSmem, "the post phase's smem fits the body's carve");
 static_assert((sizeof(dh::PostSmem) + 15) / 16 * 16 + sizeof(dfl::tree::WalkSmem) <= kSmem,
               "the tree walk's smem fits the carve past the post phase's");
@@ -1680,29 +1677,10 @@ static_assert((sizeof(dh::PostSmem) + 15) / 16 * 16 + (dfl::kTopK - 1) * dfl::kT
                   kSmem,
               "the sampled walk's score rows fit the carve past the post phase's");
 
-// A row-major e4m3 [outer][hidden] operand as 128 x box_outer SWIZZLE_128B boxes (one 128-B K row per box row).
-CUtensorMap fp8_map(uint64_t base, uint64_t hidden, uint64_t outer, uint32_t box_outer) {
-    MKH_REQUIRE(base != 0 && base % 16 == 0, "tensor map over a null or unaligned base");
-    const cuuint64_t dims[2] = {hidden, outer};
-    const cuuint64_t strides[1] = {hidden};
-    const cuuint32_t box[2] = {dh::kKStage, box_outer};
-    const cuuint32_t es[2] = {1, 1};
-    CUtensorMap m;
-    check(cuTensorMapEncodeTiled(&m, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, ptr<void>(base), dims, strides, box, es,
-                                 CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
-                                 CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE),
-          "cuTensorMapEncodeTiled(fp8)");
-    return m;
-}
-
 }  // namespace
 
 MKH_API int64_t mk_dflash_draft_head_state_words(void) {
     return dh::kStateWords;
-}
-
-MKH_API int64_t mk_dflash_draft_head_max_survivors(void) {
-    return dh::kMaxSurv;
 }
 
 MKH_API int mk_dflash_draft_head_bind(MkModule* module, const MkDflashDraftHeadBind* b, MkLaunch** out) {
@@ -1712,44 +1690,35 @@ MKH_API int mk_dflash_draft_head_bind(MkModule* module, const MkDflashDraftHeadB
                     "the image's world, its W_P band the selector rank's share (the inbox's W_P words)");
         MKH_REQUIRE(b->vocab_rank % 8 == 0 && b->vocab_rank * b->ranks < (int64_t(1) << dfl::kIdBits),
                     "vocab ids in 18 bits");
-        MKH_REQUIRE(b->hidden % 256 == 0 && b->hidden <= int64_t(dh::kMaxHidden) &&
-                        mk::cfg::kStages <= b->hidden / int64_t(dh::kKStage),
-                    "whole 16-B chunks per lane of a warp dot; the K loop fills the ring");
-        MKH_REQUIRE(b->n_pad % 64 == 0 && b->n_pad >= b->vocab_rank, "64-row blocks cover the shard");
-        const int64_t group = b->grid / b->gamma;
-        MKH_REQUIRE(b->grid <= b->n_pad / 64 && b->grid <= int64_t(dfl::kThreads) && group >= 1,
-                    "a block per CTA at least, one head per thread, a CTA per slot");
-        MKH_REQUIRE(b->ksurv >= int64_t(dfl::kTopK) && b->ksurv <= int64_t(dh::kMaxSurvLists) && b->ksurv <= b->grid,
-                    "survivor lists 16 .. 64, at most one per CTA");
+        MKH_REQUIRE(b->hidden % 64 == 0 && mk::cfg::kStages <= b->hidden / 64, "the K loop fills the ring");
+        const int64_t shard_cols = b->vocab_rank + b->hproj;
+        MKH_REQUIRE(b->n_pad % 64 == 0 && b->n_pad >= shard_cols, "64-row blocks cover the shard and the band");
+        MKH_REQUIRE(b->grid >= b->gamma && b->grid <= b->n_pad / 64 && b->grid <= int64_t(dfl::kThreads),
+                    "a CTA per slot, a block per CTA at least, one head per thread");
         MKH_REQUIRE(b->rank >= 0 && b->rank < b->ranks, "rank");
         for (int r = 0; r < b->ranks; ++r)
             MKH_REQUIRE(b->inbox_peer[r] != 0, "every rank's inbox");
-        for (uint64_t p : {b->w_scale, b->wb, b->y, b->pred_codebook, b->succ_codebook, b->words, b->state, b->part,
-                           b->resc, b->hloc, b->cand, b->unary, b->hhat, b->scores, b->pick, b->drafts, b->verify_ids})
+        for (uint64_t p : {b->wb, b->y, b->pred_codebook, b->succ_codebook, b->words, b->state, b->part, b->hloc,
+                           b->cand, b->unary, b->hhat, b->scores, b->pick, b->drafts, b->verify_ids})
             MKH_REQUIRE(p != 0, "draft_head operand");
-        MKH_REQUIRE(b->wb % 16 == 0 && b->y % 16 == 0 && b->xq % 16 == 0 && b->hloc % 4 == 0,
-                    "16-B rows for the warp dots and the x boxes");
+        MKH_REQUIRE(b->hloc % 2 == 0, "bf16 W_P y");
         const auto k = uint64_t(b->hidden);
         mkh::Params p;
-        p.add(dh::HeadArgs{
-            .w_scale = ptr<const float>(b->w_scale),
-            .stages_total = uint32_t(k / dh::kKStage),
-            .num_blocks = uint32_t(b->n_pad / 64),
-            .vocab_rank = uint32_t(b->vocab_rank),
-            .id0 = uint32_t(b->rank * b->vocab_rank),
-        });
-        p.add(fp8_map(b->wq, k, uint64_t(b->vocab_rank), 64));
-        // the box's x rows past gamma read as zeros (TMA out-of-bounds fill)
-        p.add(fp8_map(b->xq, k, uint64_t(b->gamma), dh::kRows));
+        p.add(mk::DensePersistArgs{
+            .stages_total = uint32_t(k / 64), .num_blocks = uint32_t(b->n_pad / 64), .n_out = uint32_t(shard_cols)});
+        p.add(bf16_map(b->wb, k, uint64_t(shard_cols), 64, k));
+        // y rows 1 .. gamma; the box's rows past gamma read as zeros (TMA out-of-bounds fill)
+        p.add(bf16_map(b->y + k * 2, k, uint64_t(b->gamma), dh::kRows, k));
+        p.add(dh::ListSink::Args{.hloc = ptr<__nv_bfloat16>(b->hloc),
+                                 .vocab_rank = uint32_t(b->vocab_rank),
+                                 .hproj = uint32_t(b->hproj),
+                                 .id0 = uint32_t(b->rank * b->vocab_rank)});
         dh::PostArgs post{};
         for (int r = 0; r < 8; ++r)
             post.inbox_peer[r] = r < b->ranks ? ptr<uint64_t>(b->inbox_peer[r]) : nullptr;
         post.part = ptr<uint64_t>(b->part);
-        post.resc = ptr<uint64_t>(b->resc);
-        post.hloc = ptr<__nv_bfloat16>(b->hloc);
+        post.hloc = ptr<const __nv_bfloat16>(b->hloc);
         post.state = ptr<uint32_t>(b->state);
-        post.wb = ptr<const __nv_bfloat16>(b->wb);
-        post.y = ptr<const __nv_bfloat16>(b->y);
         post.pred_cb = ptr<const __nv_bfloat16>(b->pred_codebook);
         post.succ_cb = ptr<const __nv_bfloat16>(b->succ_codebook);
         post.words = ptr<const int64_t>(b->words);
@@ -1764,10 +1733,6 @@ MKH_API int mk_dflash_draft_head_bind(MkModule* module, const MkDflashDraftHeadB
         post.ranks = uint32_t(b->ranks);
         post.gamma = uint32_t(b->gamma);
         post.hproj = uint32_t(b->hproj);
-        post.vocab_rank = uint32_t(b->vocab_rank);
-        post.hidden = uint32_t(k);
-        post.group = uint32_t(group);
-        post.ksurv = uint32_t(b->ksurv);
         post.mult = float(b->mult);
         post.cap = float(b->cap);
         p.add(post);
