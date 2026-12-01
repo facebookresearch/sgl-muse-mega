@@ -10,7 +10,7 @@ kv_len); the head writes the verify window's ids; the verify's capture layers le
 The draft is one launch per draft layer (layer images layer / tail: the attention on the first-dispatched 9 clusters,
 its split-KV combine leading the layer's queue; each conv's side 0 a prepare unit: a GEMM unit with the conv's prepare
 in its epilogue), after the entry and layer 0's own qkv launch (the dense qkv image), then the draft head (draft_head:
-an e4m3 pre-score of the shard, exact bf16 rescoring of the survivors that cover each rank's pre-score top-PRESCORE_K).
+the bf16 lm_head over the shard, the top-16 kept in its epilogue).
 The verify is the stack with b_live = B and the capture pointers; at B = 8 it runs on the 8-row images (``verify``;
 ``verify_padded()``: the 16-row images at b_live 8, whose live rows are bitwise the same).
 
@@ -61,7 +61,6 @@ from .weights import (
 )
 
 BF16, F32, I32 = torch.bfloat16, torch.float32, torch.int32
-PRESCORE_K = 32  # the survivor top-K per rank
 
 
 def capture_layers(cfg: Config, layers) -> tuple[int, ...]:
@@ -178,7 +177,7 @@ def draft_rope_cache(rows: int, cfg: DraftConfig) -> torch.Tensor:
 class DraftDevice:
     """The draft's device tensors on one rank, allocated with the target's weights: the draft in the kernels' layouts
     (``DraftModel``), the head weight W = [the target lm_head's vocab shard | the draft's W_P band | zero pad to the
-    256-row schedule] (the head reads both in one pass) and the pre-score's e4m3 copy of the vocab shard.
+    256-row schedule] (the head reads both in one pass).
     """
 
     def __init__(
@@ -190,7 +189,6 @@ class DraftDevice:
         self.hw = torch.zeros(s.n_pad, cfg.hidden, dtype=BF16, device=device)
         self.hw[: cfg.vocab_rank] = lm_head
         self.hw[cfg.vocab_rank : s.shard_cols] = self.model.wp_rows
-        self.wq, self.w_scale = head.quantize_rows(self.hw[: cfg.vocab_rank])
 
 
 class Context:
@@ -209,7 +207,6 @@ class Context:
         self.rank, self.device = stack.rank, stack.bufs.device
         self.paths = paths = build(dflash=True, world=cfg.world, tree=tree)
         self.model, self.hw = draft.model, draft.hw
-        self.wq, self.w_scale = draft.wq, draft.w_scale
         self.shape = {
             b: head_shape(cfg, self.dcfg, self.rank, b, self.device)
             for b in DFLASH_BLOCKS
@@ -333,8 +330,6 @@ class Iteration:
         # every qkv's x: [block rows | context rows (the entry's ctx_n)]
         self.x_qkv = zb(max(16, 2 * b), hidden)
         self.y = zb(head.ROWS + 1, hidden)
-        # the draft head's x rows: y rows 1 .. B - 1 in e4m3, written by the last draft layer's final norm
-        self.xq = torch.zeros(b - 1, hidden, dtype=torch.uint8, device=dev)
         ci = cx.attn_c[b]
         self.lb: list[LayerBuffers] = []
         r_a = zb(b, hidden)
@@ -518,8 +513,6 @@ class Iteration:
         v["ar_ready"][0] = words.count("row0")
         v["ar_r_in"][1], v["ar_r_out"][1] = lb.r_b, lb.r_c
         v["ar_w"][1], v["ar_h"][1] = (m.norm, self.y) if tail else (nx.input_norm, lb.h)
-        if tail:
-            v["xq"] = self.xq
         v["ar_ready"][1] = words.count("row1")
         v["ar_rin_gate"][1], v["ar_rin_arrivals"][1] = row0
         self._gathers(
@@ -584,17 +577,13 @@ class Iteration:
             cx.draft_head_lib,
             cx.draft_head_tree_mod if self.tree else cx.draft_head_mod,
             cx.shape[b],
-            PRESCORE_K,
             cx.hw[: cx.shape[b].shard_cols],
-            cx.wq,
-            cx.w_scale,
             self.y,
             m.pred,
             m.succ,
             self.words,
             cx.group,
             out=self.head_out,
-            xq=self.xq,
             tree=(f.tree, f.cos_sin, f.cos_sin_cache) if self.tree else None,
             sample=(cx.draft_head_sample_mod, self.samp) if self.sample else None,
         )

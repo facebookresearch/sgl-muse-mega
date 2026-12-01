@@ -54,9 +54,9 @@ replicated. Where TP changes the numerics:
      fc K-split by captured feature with partials accumulated across the 5 capture launches.
 
 The DFlash kernels' operation orders in torch follow (``# ---- the kernels' operation orders ----``): each unit's
-emulation or model (the entry, the qkv epilogue, the attention, the head's keys and lattice, the layer's RMS tree, the
-draft head's rescoring), held against the reference above by the unit tests and used by the kernel tests' checks.
-Names are prefixed by their unit where they would collide.
+emulation or model (the entry, the qkv epilogue, the attention, the head's keys and lattice, the layer's RMS tree),
+held against the reference above by the unit tests and used by the kernel tests' checks. Names are prefixed by their
+unit where they would collide.
 """
 
 from __future__ import annotations
@@ -868,12 +868,6 @@ def run_iteration(
 
 # ---- the kernels' operation orders ----
 
-LANES, CHUNK = (
-    32,
-    8,
-)  # the draft head's warp dot: lane l sums the 16-B chunks (8 bf16) l, l + 32, ..
-
-
 # ---- the entry ----
 
 
@@ -1235,61 +1229,12 @@ def add_rms_norm_tree(
 # ---- the draft head ----
 
 
-def quantize_y(y: torch.Tensor) -> torch.Tensor:
-    """The kernel's activation rows (quantize_row): x 448 / amax in fp32, e4m3 round to nearest even (uint8 [rows, H]).
-    An all-zero row keeps scale 1."""
-    a = y.float().abs().amax(1, keepdim=True)
-    inv = torch.where(a > 0, torch.tensor(448.0) / a, torch.ones_like(a))
-    return (y.float() * inv).to(torch.float8_e4m3fn).view(torch.uint8)
-
-
-def warp_dot(w: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    """The kernel's rescoring dot of each bf16 row of ``w`` [n, H] with ``y`` [H] (fp32 [n]): lane l accumulates the
-    16-B chunks j = l + 32 i, i ascending, each chunk's 8 products in order (one rounding per FMA: a product of two
-    bf16 is exact in fp32), then the xor butterfly 16, 8, 4, 2, 1."""
-    n, hid = w.shape
-    per = hid // (LANES * CHUNK)
-    wf = w.float().view(n, per, LANES, CHUNK)
-    yf = y.float().view(per, LANES, CHUNK)
-    acc = torch.zeros(n, LANES, dtype=torch.float32, device=w.device)
-    for i in range(per):
-        for u in range(CHUNK):
-            acc = acc + wf[:, i, :, u] * yf[i, :, u]
-    lane = torch.arange(LANES, device=w.device)
-    for o in (16, 8, 4, 2, 1):
-        acc = acc + acc[:, lane ^ o]
-    return acc[:, 0]
-
-
-def exact_logits(w: torch.Tensor, y: torch.Tensor, chunk: int = 4096) -> torch.Tensor:
-    """bf16 logits of every row of the shard ``w`` for each row of ``y`` [g, H] in the rescoring's order ([g, rows])."""
-    out = torch.empty(y.shape[0], w.shape[0], dtype=torch.bfloat16, device=w.device)
-    for r in range(y.shape[0]):
-        for c0 in range(0, w.shape[0], chunk):
-            out[r, c0 : c0 + chunk] = warp_dot(w[c0 : c0 + chunk], y[r]).to(
-                torch.bfloat16
-            )
-    return out
-
-
 def key_values(k: torch.Tensor) -> torch.Tensor:
     """The bf16 logits of candidate keys (head.keys' inverse on the value half)."""
     o = (k >> head.ID_BITS) & 0xFFFF
     bits = torch.where(o & 0x8000 != 0, o & 0x7FFF, ~o & 0xFFFF)
     bits = torch.where(o == 0xFFFF, torch.full_like(bits, 0x7FC0), bits)
     return bits.to(torch.int16).view(torch.bfloat16)
-
-
-def survived(resc: torch.Tensor, cand: torch.Tensor) -> torch.Tensor:
-    """Per slot: is every candidate of ``cand`` [gamma, 16] (the exact global top-16) among some rank's survivors?
-    ``resc`` = the ranks' survivor keys [ranks, gamma, max] (zeroed before the launch).
-    """
-    ids = key_ids(resc)
-    ids = torch.where(resc != 0, ids, torch.full_like(ids, -1))
-    flat = ids.permute(1, 0, 2).reshape(cand.shape[0], -1)
-    return torch.stack(
-        [torch.isin(cand[e].long(), flat[e]).all() for e in range(cand.shape[0])]
-    )
 
 
 # ---- the token tree (kernels/dflash/tree.cuh) ----

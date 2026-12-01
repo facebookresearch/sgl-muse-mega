@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <cuda.h>
 #include <cuda_bf16.h>
-#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <type_traits>
 
@@ -959,7 +958,6 @@ struct Params {
     uint32_t rank;                  // TP rank
     uint32_t phase_offset;          // the draft layer's index (the planes' phase offset)
     uint64_t* diag;                 // host-pinned hang record (the bounded spins above), or nullptr
-    uint8_t* xq;  // the last layer: the draft head's e4m3 rows of y (rows 1 .. B - 1), quantized by its final norm
 #if MK_DFLASH_ATTN
     DraftAttnArgs attn;        // this layer's q rows, kv_len, the partials, the attention word
     nv_bfloat16* x_attn;       // the combine's output: o_proj's x (gemm 0)
@@ -1502,55 +1500,6 @@ __device__ __forceinline__ void queue_body(const Prm& p, uint8_t* smem) {
 #pragma unroll
                 for (uint32_t r = 0; r < kRanks; ++r)
                     planes[r] = mine + (uint64_t(phase) * kRanks + r) * kSlot + row * kH;
-                // the last layer's final norm also quantizes y rows 1 .. B - 1 for the draft head (its x: amax over
-                // the row, 448 / amax, e4m3 round to nearest even, saturating)
-                const auto xq_rows = [&](const nv_bfloat16(&hn)[8], const uint32_t col) {
-                    if constexpr (MK_DFLASH_PROG == kProgTail) {
-                        if (c.arg != 1 || row == 0) return;
-                        float m = 0.0f;
-#pragma unroll
-                        for (uint32_t e = 0; e < 8; ++e)
-                            m = fmaxf(m, fabsf(__bfloat162float(hn[e])));
-#pragma unroll
-                        for (uint32_t o = 16; o >= 1; o >>= 1)
-                            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-                        // the row's amax over the cluster: the 32 vw maxima exchanged as the norm's partials are
-                        const uint32_t buf = rows & 1u;
-                        if (lane == 0) {
-                            cstage[buf][vw] = m;
-                            const uint32_t src = ptx::to_shared(&cstage[buf][vw]), sbar = ptx::to_shared(&xchg[buf]);
-#pragma unroll 1
-                            for (uint32_t q = 1; q < kW; ++q) {
-                                const uint32_t peer = (rank + q) % kW;
-                                ptx::st_async_cluster_b32(ptx::mapa_shared_cluster(src, peer), __float_as_uint(m),
-                                                          ptx::mapa_shared_cluster(sbar, peer));
-                            }
-                            if (item_warp == 0)
-                                ptx::mbar_arrive_expect_tx(&xchg[buf], (kW - 1) * 8 * 4);
-                            else
-                                ptx::mbar_arrive(&xchg[buf]);
-                        }
-                        ptx::mbar_wait_parity_acquire_cluster_poll(&xchg[buf], (rows >> 1) & 1u);
-                        ++rows;
-                        float amax = cstage[buf][lane];
-#pragma unroll
-                        for (uint32_t o = 16; o >= 1; o >>= 1)
-                            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-                        const float inv = amax > 0.f ? __fdiv_rn(448.f, amax) : 1.f;
-                        uint32_t q8[2];
-#pragma unroll
-                        for (uint32_t q = 0; q < 4; ++q) {
-                            const float2 f = make_float2(__fmul_rn(__bfloat162float(hn[2 * q]), inv),
-                                                         __fmul_rn(__bfloat162float(hn[2 * q + 1]), inv));
-                            const uint32_t pq = __nv_cvt_float2_to_fp8x2(f, __NV_SATFINITE, __NV_E4M3);
-                            if (q & 1)
-                                q8[q / 2] |= pq << 16;
-                            else
-                                q8[q / 2] = pq;
-                        }
-                        *reinterpret_cast<uint2*>(p.xq + uint64_t(row - 1) * kH + col) = make_uint2(q8[0], q8[1]);
-                    }
-                };
                 ar_norm_row<kRanks>(
                     vw, lane, planes, a.r_in + row * kH, a.r_out + row * kH, a.w, a.h + row * kH, a.eps, p.diag,
                     [&](const float part) {
@@ -1575,8 +1524,7 @@ __device__ __forceinline__ void queue_body(const Prm& p, uint8_t* smem) {
                         ptx::mbar_wait_parity_acquire_cluster_poll(&xchg[buf], (rows >> 1) & 1u);
                         ++rows;
                         return rowops::arnorm_vw_butterfly(cstage[buf][lane]);
-                    },
-                    xq_rows);
+                    });
                 // publish first, restore after: the readers need h and r, not the cleared planes (a plane is
                 // pushed again only by a later launch, behind its grid wait)
                 ::ptx::fence_async_global();

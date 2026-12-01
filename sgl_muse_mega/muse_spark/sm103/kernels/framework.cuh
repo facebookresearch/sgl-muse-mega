@@ -735,12 +735,10 @@ __launch_bounds__(256, 1) __global__
 // Persist smem carve = the dense ck=1 carve + one tmem-empty barrier at the
 // pool tail (the persistent accumulator handoff). The persistent body drains
 // the accumulator unrounded: its out tile is [m, 64] fp32, twice the bf16
-// tile; f32_tile = false keeps the bf16 tile's carve (draft_head's body,
-// which has a tile of its own).
-__host__ __device__ constexpr DenseSmemLayout dense_persist_smem_layout(uint32_t m, uint32_t pack, uint32_t ring,
-                                                                        bool f32_tile = true) {
+// tile.
+__host__ __device__ constexpr DenseSmemLayout dense_persist_smem_layout(uint32_t m, uint32_t pack, uint32_t ring) {
     DenseSmemLayout l = dense_smem_layout(m, pack, ring, 1);
-    const uint32_t grow = f32_tile ? m * 128 : 0;
+    const uint32_t grow = m * 128;
     l.cmb_off += grow;
     l.tmem_off += grow;
     l.bar_off += grow;

@@ -4,7 +4,6 @@
 // libraries include this file under MK_HOST for the argument structs.
 #include <cstdint>
 #include <cuda_bf16.h>
-#include <cuda_fp8.h>
 
 #include "dflash/common.cuh"
 #if MK_DFLASH_TREE
@@ -539,283 +538,119 @@ __global__ __launch_bounds__(256, 1) void draft_entry(const __grid_constant__ en
 
 }  // namespace mk::dflash
 
-// draft_head: the draft head over an e4m3 pre-score of the lm_head shard, with exact rescoring of what can reach
-// the top-16.
+// draft_head: the draft head on the lm_head's persistent bf16 body (framework.cuh dense_persist_body), with a top-16
+// list sink in place of the logits' gather.
 //
-// A bf16 head would stream the rank's bf16 vocab shard to score every vocab row of the block's rows 1 .. gamma. This
-// head streams an e4m3 copy (one fp32 scale per vocab row: half the bytes) and recomputes in bf16 only the rows that
-// can reach the top-16:
-//   xq        y rows 1 .. gamma as e4m3 (one scale per row, amax / 448), written by the last draft layer's final norm
-//             (dflash/layer.cu): every x producer reads them behind the grid wait (its W ring streams meanwhile)
-//   prescore  the lm_head's persistent mainloop at kind::f8f6f4 (K 128 per stage, the same 8 KB stages); per [64 x 16]
-//             tile the epilogue keys each score (accumulator x the vocab row's scale; xq's scale is per x row and
-//             cannot reorder a row) into the CTA's per-row top-16 lists
-//   rescore   the `group` CTAs of slot e take row e's survivors: every list entry at or above the ksurv-th largest list
-//             head (>= ksurv entries: they hold the rank's pre-score top-ksurv), plus the rank's W_P rows; each exact
-//             logit is bf16 of an fp32 dot over the bf16 shard row, one warp per row in a fixed order (lane l sums
-//             the 16-B chunks l, l + 32, .. in sequence, then a xor butterfly 16, 8, 4, 2, 1). The group's last CTA
-//             takes the rank's top-16 of the survivors' exact keys.
+// One pass over W = [the rank's vocab rows of the target lm_head | its rows of W_P] (one tensor map: the band fills the
+// shard's last block's pad rows) against y rows 1 .. gamma, read behind the grid wait:
+//   lists     per [64 x 16] tile the sink keys each vocab logit (bf16 of the fp32 accumulator, then the id) into the
+//             CTA's per-row top-16 lists, and stores the band's W_P y (bf16)
+//   merge     CTA e takes row e's entries at or above the 16th largest list head (<= 16 lists of 16: a list whose head
+//             is below it holds no top-16 key) and their top-16, the rank's candidates
 //   the rest  the tagged exchange of 16 candidate + the W_P y words per row to every rank, the global
 //             top-16, the unary scores and slot e's lattice; each lattice CTA also stores its per-predecessor argmax,
 //             so the last one's walk is gamma table lookups.
-// The candidates are the exact top-16 (in this dot order) whenever every global candidate survives on its rank: in its
-// CTA's pre-score top-16 and at or above that rank's ksurv-th list head.
+// The candidates are the exact top-16 of the bf16 logits (in the MMA's accumulation order).
 //
-// launch: grid = the lm_head's persistent grid over the fp8 shard's 64-row blocks, block 256, smem
-// dense_persist_smem_layout(16, 4, 20, false).size, PDL (static smem: the sink's lists and score tile)
+// launch: grid = the lm_head's persistent grid over the shard's 64-row blocks, block 256, smem
+// dense_persist_smem_layout(16, 4, 20).size, PDL (static smem: the sink's lists)
 
 namespace mk::dflash::head {
 
-inline constexpr uint32_t kRows = 16;                        // the persist tile's x rows (gamma <= 15 live)
-inline constexpr uint32_t kBN = 64;                          // vocab rows per block
-inline constexpr uint32_t kKStage = 128;                     // fp8 elements per stage (one 128-B swizzle row)
-inline constexpr uint32_t kStageStride = 82;                 // 80 keys + 2: the warp's 4 rows on different banks
-inline constexpr uint32_t kMaxSurvLists = 64;                // ksurv <= 64
-inline constexpr uint32_t kMaxSurv = kMaxSurvLists * kTopK;  // survivors per row
-inline constexpr uint32_t kMaxHidden = 8192;
-// state words (u32, zeroed once): the launch epoch, CTA arrivals, lattices done, then one group count per slot
-inline constexpr uint32_t kStEpoch = 0, kStCtas = 1, kStLattice = 2, kStGroup = 3;
-inline constexpr uint32_t kStateWords = kStGroup + kRows;
+inline constexpr uint32_t kRows = 16;                // the persist tile's x rows (gamma <= 15 live)
+inline constexpr uint32_t kBN = 64;                  // vocab rows per block
+inline constexpr uint32_t kStageStride = 82;         // 80 keys + 2: the warp's 4 rows on different banks
+inline constexpr uint32_t kMaxSurv = kTopK * kTopK;  // the merge's entries per row
+// state words (u32, zeroed once): the launch epoch, CTA arrivals, lattices done
+inline constexpr uint32_t kStEpoch = 0, kStCtas = 1, kStLattice = 2;
+inline constexpr uint32_t kStateWords = 3;
 
-// A pre-score's key: the fp32 order image over the score, the id below (a max over keys is the pre-score's order).
-__device__ __forceinline__ uint64_t score_key(float s, uint32_t id) {
-    const uint32_t b = __float_as_uint(s);
-    const uint32_t o = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
-    return (static_cast<uint64_t>(o) << kIdBits) | ((1u << kIdBits) - 1u - id);
-}
-
-struct PrescoreTileSmem {
+struct ListSmem {
     uint64_t list[kRows][kTopK];
     uint64_t stage[kRows][kStageStride];
-    float score[kRows][kBN];  // the epilogue's transpose: [x row][vocab row]
 };
 
-__device__ __forceinline__ PrescoreTileSmem& tile_smem() {
-    __shared__ PrescoreTileSmem s;
+__device__ __forceinline__ ListSmem& list_smem() {
+    __shared__ ListSmem s;
     return s;
 }
 
-struct HeadArgs {
-    const float* w_scale;   // [vocab_rank] the fp8 rows' scales
-    uint32_t stages_total;  // hidden / 128
-    uint32_t num_blocks;    // the fp8 shard's 64-row blocks (the schedule's)
-    uint32_t vocab_rank;
-    uint32_t id0;  // the shard's first vocab id
+// The persist body's sink. Thread (row t, packet p) holds 8 of the row's 64 logits: the band's columns store their
+// bf16 W_P y; the row's 8 lanes stage the list and the vocab keys above its 16th, then each staged key's rank (count
+// of greater staged keys) places it.
+struct ListSink {
+    struct Args {
+        __nv_bfloat16* hloc;  // [16 rows][hproj] the rank's W_P y
+        uint32_t vocab_rank;
+        uint32_t hproj;
+        uint32_t id0;  // the shard's first vocab id
+    };
+    static constexpr bool kFenceSys = false;  // nothing leaves the CTA from a tile; the post phase publishes
+    static constexpr bool kPrologue = true;
+
+    static __device__ __forceinline__ void prologue(const Args&, const uint32_t quad, const uint32_t lane_idx) {
+        uint64_t* const list = &list_smem().list[0][0];
+        const uint32_t tid = quad * 32 + lane_idx;
+        list[tid] = 0;
+        list[tid + 128] = 0;
+    }
+
+    template <uint32_t kM>
+    static __device__ __forceinline__ void tile(const Args& a, const uint32_t w_outer, const uint32_t n_out,
+                                                const float* out_tile, const uint32_t quad, const uint32_t lane_idx) {
+        static_assert(kM == kRows);
+        ListSmem& s = list_smem();
+        const uint32_t tid = quad * 32 + lane_idx, t = tid >> 3, p = tid & 7;
+        const float4 v0 = *reinterpret_cast<const float4*>(out_tile + t * kBN + p * 8);
+        const float4 v1 = *reinterpret_cast<const float4*>(out_tile + t * kBN + p * 8 + 4);
+        const float sv[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+        uint64_t k[8];
+#pragma unroll
+        for (uint32_t e = 0; e < 8; ++e) {
+            const uint32_t col = w_outer + p * 8 + e;
+            const __nv_bfloat16 h = __float2bfloat16_rn(sv[e]);
+            k[e] = col < a.vocab_rank ? make_key(__bfloat16_as_ushort(h), a.id0 + col) : 0;
+            if (col >= a.vocab_rank && col < n_out) a.hloc[t * a.hproj + col - a.vocab_rank] = h;
+        }
+        const uint64_t thr = s.list[t][kTopK - 1];
+        uint32_t mine = 0;
+#pragma unroll
+        for (uint32_t e = 0; e < 8; ++e)
+            mine += k[e] > thr;
+        uint32_t incl = mine;
+#pragma unroll
+        for (uint32_t o = 1; o < 8; o <<= 1) {
+            const uint32_t y = __shfl_up_sync(0xffffffffu, incl, o, 8);
+            if (p >= o) incl += y;
+        }
+        const uint32_t total = __shfl_sync(0xffffffffu, incl, 7, 8);
+        uint64_t* st = s.stage[t];
+        for (uint32_t j = p; j < kTopK; j += 8)
+            st[j] = s.list[t][j];
+        uint32_t w = kTopK + incl - mine;
+#pragma unroll
+        for (uint32_t e = 0; e < 8; ++e)
+            if (k[e] > thr) st[w++] = k[e];
+        __syncwarp();
+        const uint32_t n = kTopK + total;
+        for (uint32_t i = p; i < n; i += 8) {
+            const uint64_t key = st[i];
+            uint32_t r = 0;
+            for (uint32_t j = 0; j < n; ++j)
+                r += st[j] > key;
+            if (r < kTopK) s.list[t][r] = key;
+        }
+        __syncwarp();
+    }
+
+    static __device__ __forceinline__ void arrive(const Args&) {}
 };
-
-// The per-tile list update: thread (row t, packet p) holds 8 of the row's 64 scores. The row's 8 lanes stage the list
-// and the keys above its 16th, then each staged key's rank (count of greater staged keys) places it.
-__device__ __forceinline__ void tile_lists(const HeadArgs& a, const uint32_t w_outer, const uint32_t tid) {
-    PrescoreTileSmem& s = tile_smem();
-    const uint32_t t = tid >> 3, p = tid & 7;
-    const float4 v0 = *reinterpret_cast<const float4*>(&s.score[t][p * 8]);
-    const float4 v1 = *reinterpret_cast<const float4*>(&s.score[t][p * 8 + 4]);
-    const float sv[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
-    uint64_t k[8];
-#pragma unroll
-    for (uint32_t e = 0; e < 8; ++e) {
-        const uint32_t col = w_outer + p * 8 + e;
-        k[e] = col < a.vocab_rank ? score_key(sv[e], a.id0 + col) : 0;
-    }
-    const uint64_t thr = s.list[t][kTopK - 1];
-    uint32_t mine = 0;
-#pragma unroll
-    for (uint32_t e = 0; e < 8; ++e)
-        mine += k[e] > thr;
-    uint32_t incl = mine;
-#pragma unroll
-    for (uint32_t o = 1; o < 8; o <<= 1) {
-        const uint32_t y = __shfl_up_sync(0xffffffffu, incl, o, 8);
-        if (p >= o) incl += y;
-    }
-    const uint32_t total = __shfl_sync(0xffffffffu, incl, 7, 8);
-    uint64_t* st = s.stage[t];
-    for (uint32_t j = p; j < kTopK; j += 8)
-        st[j] = s.list[t][j];
-    uint32_t w = kTopK + incl - mine;
-#pragma unroll
-    for (uint32_t e = 0; e < 8; ++e)
-        if (k[e] > thr) st[w++] = k[e];
-    __syncwarp();
-    const uint32_t n = kTopK + total;
-    for (uint32_t i = p; i < n; i += 8) {
-        const uint64_t key = st[i];
-        uint32_t r = 0;
-        for (uint32_t j = 0; j < n; ++j)
-            r += st[j] > key;
-        if (r < kTopK) s.list[t][r] = key;
-    }
-    __syncwarp();
-}
-
-// The persistent body (framework.cuh's dense_persist_body) over the e4m3 shard: the same roles, ring and
-// accumulator handoff, kind::f8f6f4 MMAs, the x producer gated on xq, and the list sink in place of the bf16 tile.
-template <uint32_t kStages, uint32_t kPack, bool kEvictFirst>
-__device__ __forceinline__ void head_body(const HeadArgs& a, const CUtensorMap& tmap_w, const CUtensorMap& tmap_x) {
-    constexpr uint32_t kM = kRows;
-    constexpr uint32_t kStageBytes = kBN * 128;
-    constexpr uint32_t kXTile = kM * 128;
-    constexpr uint32_t kNumSlots = kStages / kPack;
-    constexpr uint32_t kAtoms = 4;  // K 32 per kind::f8f6f4 MMA
-    constexpr uint32_t kTmemCols = dense_tmem_cols(kM);
-    constexpr uint32_t kEpiThreads = kDenseRoles.n_epi * 32;
-    static_assert(kStages % kPack == 0 && kPack <= kStages / 2, "pack must divide the ring and be <= half of it");
-    // kind::f8f6f4 instruction descriptor: the kind::f16 layout, A / B type E4M3 = 0, D F32, M 64, N kM
-    constexpr uint32_t idesc = (1u << 4) | ((kM >> 3) << 17) | ((kBN >> 4) << 24);
-
-    constexpr DenseSmemLayout kSmem = dense_persist_smem_layout(kM, kPack, kStages, false);
-    extern __shared__ __align__(1024) uint8_t smem_buf[];
-    const uint32_t smem_w = ptx::to_shared(smem_buf);
-    const uint32_t smem_x = smem_w + kSmem.x_off;
-    auto tmem_addr_storage = reinterpret_cast<uint32_t*>(smem_buf + kSmem.tmem_off);
-    uint64_t* const bar_base = reinterpret_cast<uint64_t*>(smem_buf + kSmem.bar_off);
-    uint64_t* const full_bars = bar_base;
-    uint64_t* const empty_bars = bar_base + kNumSlots;
-    uint64_t* const tmem_full_bar = bar_base + 2 * kNumSlots;
-    uint64_t* const tmem_empty_bar = bar_base + 2 * kNumSlots + 1;
-
-    const uint32_t warp_idx = ptx::warp_idx_sync();
-    const uint32_t lane_idx = ptx::lane_idx();
-    const uint32_t cta = blockIdx.x, ctas = gridDim.x, nb = a.num_blocks;
-    const uint32_t umin_stages = a.stages_total < kStages ? a.stages_total : kStages;
-
-    if (warp_idx == kDensePrefetch && ptx::elect_one_sync()) {
-        for (uint32_t q = 0; q < umin_stages; ++q)
-            dense_prefetch_w(&tmap_w, static_cast<int32_t>(q * kKStage), static_cast<int32_t>(cta * kBN));
-    }
-    if (warp_idx == kDenseGate && ptx::elect_one_sync()) {
-        ptx::prefetch_tensormap(&tmap_w);
-        ptx::prefetch_tensormap(&tmap_x);
-        for (uint32_t i = 0; i < kNumSlots; ++i) {
-            ptx::mbar_init(&full_bars[i], 1);
-            ptx::mbar_init(&empty_bars[i], 1);
-        }
-        ptx::mbar_init(tmem_full_bar, 1);
-        ptx::mbar_init(tmem_empty_bar, 1);
-        ptx::fence_mbarrier_init_release_cluster();
-    }
-    if (warp_idx == kDenseTmem) ptx::tcgen05_alloc(ptx::to_shared(tmem_addr_storage), kTmemCols);
-    __syncthreads();
-    const uint32_t taddr = tmem_addr_storage[0];
-
-    // warp 1: x producer, behind the grid wait (xq is the predecessor's output)
-    if (warp_idx == kDenseGate) {
-        ptx::griddepcontrol_wait();
-        if (ptx::elect_one_sync()) ptx::griddepcontrol_launch_dependents();
-        uint32_t slot = 0, phase = 0;
-        for (uint32_t b = cta; b < nb; b += ctas) {
-            for (uint32_t s = 0; s < a.stages_total; s += kPack) {
-                const uint32_t deliveries = a.stages_total - s < kPack ? a.stages_total - s : kPack;
-                ptx::mbar_wait_parity_poll(&empty_bars[slot], phase ^ 1);
-                if (ptx::elect_one_sync()) {
-                    for (uint32_t d = 0; d < deliveries; ++d)
-                        ptx::cp_async_bulk_tensor_2d_load_hint(smem_x + (slot * kPack + d) * kXTile, &tmap_x,
-                                                               static_cast<int32_t>((s + d) * kKStage), 0,
-                                                               &full_bars[slot], ptx::kEvictNormal);
-                }
-                __syncwarp();
-                slot = slot == kNumSlots - 1 ? 0 : slot + 1;
-                phase ^= slot == 0;
-            }
-        }
-    }
-
-    // warp 0: W producer (never waits on the grid: the fp8 shard is a weight)
-    if (warp_idx == kDenseWProducer) {
-        uint32_t slot = 0, phase = 0;
-        for (uint32_t b = cta; b < nb; b += ctas) {
-            const uint32_t w_outer = b * kBN;
-            for (uint32_t s = 0; s < a.stages_total; s += kPack) {
-                const uint32_t deliveries = a.stages_total - s < kPack ? a.stages_total - s : kPack;
-                ptx::mbar_wait_parity_poll(&empty_bars[slot], phase ^ 1);
-                if (ptx::elect_one_sync()) {
-                    for (uint32_t d = 0; d < deliveries; ++d)
-                        ptx::cp_async_bulk_tensor_2d_load_hint(smem_w + (slot * kPack + d) * kStageBytes, &tmap_w,
-                                                               static_cast<int32_t>((s + d) * kKStage),
-                                                               static_cast<int32_t>(w_outer), &full_bars[slot],
-                                                               kEvictFirst ? ptx::kEvictFirst : ptx::kEvictNormal);
-                    ptx::mbar_arrive_expect_tx(&full_bars[slot], deliveries * (kStageBytes + kXTile));
-                }
-                __syncwarp();
-                slot = slot == kNumSlots - 1 ? 0 : slot + 1;
-                phase ^= slot == 0;
-            }
-        }
-    }
-
-    // warp 2: MMA (single accumulator; block j opens after the epilogue drained block j - 1)
-    if (warp_idx == kDenseMma) {
-        const uint64_t w_desc0 = ptx::mma_smem_desc_k_major<uint8_t, kKStage, 128>(smem_w);
-        const uint64_t x_desc0 = ptx::mma_smem_desc_k_major<uint8_t, kKStage, 128>(smem_x);
-        uint32_t slot = 0, phase = 0, j = 0;
-        for (uint32_t b = cta; b < nb; b += ctas, ++j) {
-            if (j >= 1) ptx::mbar_wait_parity_poll(tmem_empty_bar, (j - 1) & 1);
-            ptx::tcgen05_fence_after_thread_sync();
-            for (uint32_t s = 0; s < a.stages_total; s += kPack) {
-                const uint32_t deliveries = a.stages_total - s < kPack ? a.stages_total - s : kPack;
-                ptx::mbar_wait_parity_poll(&full_bars[slot], phase);
-                ptx::tcgen05_fence_after_thread_sync();
-                if (ptx::elect_one_sync()) {
-                    for (uint32_t d = 0; d < deliveries; ++d) {
-                        const uint32_t sl = slot * kPack + d;
-#pragma unroll
-                        for (uint32_t kk = 0; kk < kAtoms; ++kk) {
-                            const uint64_t da = w_desc0 + sl * (kStageBytes / 16) + kk * 2;  // +32 B per atom
-                            const uint64_t db = x_desc0 + sl * (kXTile / 16) + kk * 2;
-                            const uint32_t scale_c = (s > 0 || d > 0 || kk > 0) ? 1u : 0u;
-                            ::ptx::tcgen05_mma_f8f6f4(taddr, da, db, idesc, scale_c);
-                        }
-                    }
-                    ptx::tcgen05_commit_arrive(&empty_bars[slot]);
-                    if (s + kPack >= a.stages_total) ptx::tcgen05_commit_arrive(tmem_full_bar);
-                }
-                __syncwarp();
-                slot = slot == kNumSlots - 1 ? 0 : slot + 1;
-                phase ^= slot == 0;
-            }
-        }
-    }
-
-    // warps 4..7: lists, then per block: drain -> scores x the row scales -> transpose -> lists
-    if (warp_idx >= kDenseEpi0) {
-        const uint32_t quad = warp_idx - kDenseEpi0, tid = quad * 32 + lane_idx;
-        PrescoreTileSmem& ts = tile_smem();
-        reinterpret_cast<uint64_t*>(ts.list)[tid] = 0;
-        reinterpret_cast<uint64_t*>(ts.list)[tid + 128] = 0;
-        uint32_t j = 0;
-        for (uint32_t b = cta; b < nb; b += ctas, ++j) {
-            const uint32_t w_outer = b * kBN;
-            const uint32_t row = quad * 16 + (lane_idx & 15);
-            const float sw = w_outer + row < a.vocab_rank ? __ldg(a.w_scale + w_outer + row) : 0.f;
-            ptx::mbar_wait_parity_poll(tmem_full_bar, j & 1);
-            ptx::tcgen05_fence_after_thread_sync();
-            uint32_t v[kM];
-            ptx::tcgen05_ld_32x32b_x16(taddr, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11],
-                                       v[12], v[13], v[14], v[15]);
-            ptx::tcgen05_wait_ld();
-            ptx::sync_aligned(block::kEpi, kEpiThreads);
-            if (b + ctas < nb && warp_idx == kDenseEpi0 && ptx::elect_one_sync()) ptx::mbar_arrive(tmem_empty_bar);
-            if (lane_idx < 16) {
-#pragma unroll
-                for (uint32_t c = 0; c < kM; ++c)
-                    ts.score[c][row] = __fmul_rn(__int_as_float(v[c]), sw);
-            }
-            ptx::sync_aligned(block::kEpi, kEpiThreads);
-            tile_lists(a, w_outer, tid);
-            ptx::sync_aligned(block::kEpi, kEpiThreads);  // the score tile is rewritten by the next block
-        }
-        if (warp_idx == kDenseEpi0) ptx::tcgen05_dealloc(taddr, kTmemCols);  // no relinquish
-    }
-}
 
 struct PostArgs {
     uint64_t* inbox_peer[8];       // every rank's inbox [2 halves][ranks][16 rows][kInboxWords], this rank's at [rank]
-    uint64_t* part;                // [grid][16 rows][16] per-CTA pre-score lists
-    uint64_t* resc;                // [16 rows][kMaxSurv] the survivors' exact keys
-    __nv_bfloat16* hloc;           // [16 rows][hproj] the rank's W_P y
+    uint64_t* part;                // [grid][16 rows][16] per-CTA lists
+    const __nv_bfloat16* hloc;     // [16 rows][hproj] the rank's W_P y (the sink's)
     uint32_t* state;               // u32 [kStateWords]
-    const __nv_bfloat16* wb;       // [vocab_rank + hproj][hidden] the bf16 shard, then the W_P band
-    const __nv_bfloat16* y;        // [>= gamma + 1][hidden]
     const __nv_bfloat16* pred_cb;  // [vocab][256]
     const __nv_bfloat16* succ_cb;  // [vocab][256]
     const int64_t* words;          // the step words (the anchor)
@@ -830,16 +665,11 @@ struct PostArgs {
     uint32_t ranks;
     uint32_t gamma;
     uint32_t hproj;
-    uint32_t vocab_rank;
-    uint32_t hidden;
-    uint32_t group;  // CTAs per slot (the rescoring group)
-    uint32_t ksurv;  // the survivors cover the rank's pre-score top-ksurv
     float mult;
     float cap;
 };
 
 struct PostSmem {
-    alignas(16) __nv_bfloat16 yrow[kMaxHidden];
     uint64_t surv[kMaxSurv];
     uint64_t head[kThreads];
     uint32_t wsum[kThreads / 32];
@@ -857,53 +687,19 @@ struct PostSmem {
     bool last;
 };
 
-// One warp's exact dot of y (smem) with the bf16 row `w`: lane l sums the 16-B chunks l, l + 32, .. in order, then the
-// xor butterfly; every lane returns the sum. (The products of two bf16 are exact in fp32, so each FMA rounds once.)
-__device__ __forceinline__ float warp_dot(const __nv_bfloat16* w, const __nv_bfloat16* yrow, uint32_t hidden,
-                                          uint32_t lane) {
-    const uint4* w4 = reinterpret_cast<const uint4*>(w);
-    const uint4* y4 = reinterpret_cast<const uint4*>(yrow);
-    const uint32_t n = hidden / 8 / 32;  // chunks per lane
-    float acc = 0.f;
-    for (uint32_t i0 = 0; i0 < n; i0 += 16) {
-        uint4 wv[16];
-#pragma unroll
-        for (uint32_t i = 0; i < 16; ++i)
-            if (i0 + i < n) wv[i] = __ldg(w4 + lane + 32 * (i0 + i));
-#pragma unroll
-        for (uint32_t i = 0; i < 16; ++i) {
-            if (i0 + i >= n) break;
-            const uint4 yv = y4[lane + 32 * (i0 + i)];
-            const uint32_t ww[4] = {wv[i].x, wv[i].y, wv[i].z, wv[i].w};
-            const uint32_t yy[4] = {yv.x, yv.y, yv.z, yv.w};
-#pragma unroll
-            for (uint32_t q = 0; q < 4; ++q) {
-                const __nv_bfloat162 a2 = *reinterpret_cast<const __nv_bfloat162*>(&ww[q]);
-                const __nv_bfloat162 b2 = *reinterpret_cast<const __nv_bfloat162*>(&yy[q]);
-                acc = __fmaf_rn(__low2float(a2), __low2float(b2), acc);
-                acc = __fmaf_rn(__high2float(a2), __high2float(b2), acc);
-            }
-        }
-    }
-#pragma unroll
-    for (uint32_t o = 16; o >= 1; o >>= 1)
-        acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, o));
-    return acc;
-}
-
-// Row e's survivors in a fixed order (list by list in CTA order, each list's entries >= the threshold in its order):
-// every CTA of the group builds the same array. T = the ksurv-th largest head (0 below ksurv lists).
+// Row e's merge entries in a fixed order (list by list in CTA order, each list's entries >= the threshold in its
+// order). T = the 16th largest head (0 below 16 lists).
 __device__ __forceinline__ void survivors(const PostArgs& a, uint32_t e, uint32_t ctas, PostSmem& sm) {
     const uint32_t t = threadIdx.x;
     const uint64_t* lists = a.part + e * kTopK;  // list c at lists + c x 16 x 16
     sm.head[t] = t < ctas ? __ldcg(lists + static_cast<uint64_t>(t) * kRows * kTopK) : 0;
     if (t == 0) sm.thr = 0;
     __syncthreads();
-    if (t < ctas && ctas >= a.ksurv) {
+    if (t < ctas && ctas >= kTopK) {
         uint32_t r = 0;
         for (uint32_t j = 0; j < ctas; ++j)
             r += sm.head[j] > sm.head[t];
-        if (r == a.ksurv - 1) sm.thr = sm.head[t];
+        if (r == kTopK - 1) sm.thr = sm.head[t];
     }
     __syncthreads();
     const uint64_t thr = sm.thr;
@@ -930,7 +726,7 @@ __device__ __forceinline__ void survivors(const PostArgs& a, uint32_t e, uint32_
     for (uint32_t w = 0; w < t / 32; ++w)
         base += sm.wsum[w];
     const uint32_t off = base + incl - c;
-    if (off + c > kMaxSurv) ::ptx::trap();  // <= ksurv lists of 16 by construction
+    if (off + c > kMaxSurv) ::ptx::trap();  // <= 16 lists of 16 by construction
 #pragma unroll
     for (uint32_t j = 0; j < kTopK; ++j)
         if (j < c) sm.surv[off + j] = l[j];
@@ -950,28 +746,22 @@ __device__ __forceinline__ void head_post(const PostArgs& a
                                           const sample::WalkArgs& sw
 #endif
 ) {
-    ptx::griddepcontrol_wait();  // every thread's reads of predecessor words (y, the anchor) behind the wait
+    ptx::griddepcontrol_wait();  // every thread's reads of predecessor words (the anchor) behind the wait
     __syncthreads();             // the body is done with smem: the ring is drained and the lists are final
     extern __shared__ __align__(1024) uint8_t smem_buf[];
     PostSmem& sm = *reinterpret_cast<PostSmem*>(smem_buf);
-    const PrescoreTileSmem& ts = tile_smem();
+    const ListSmem& ls = list_smem();
     const uint32_t t = threadIdx.x, cta = blockIdx.x, ctas = gridDim.x;
-    const uint32_t warp = t / 32, lane = t % 32;
 
-    a.part[(cta * kRows + t / kTopK) * kTopK + t % kTopK] = ts.list[t / kTopK][t % kTopK];
+    a.part[(cta * kRows + t / kTopK) * kTopK + t % kTopK] = ls.list[t / kTopK][t % kTopK];
     if (t == 0) sm.epoch = *reinterpret_cast<volatile uint32_t*>(a.state + kStEpoch);
     __syncthreads();
     if (t == 0) ptx::red_add_rel_b32(a.state + kStCtas, 1u);
-    if (cta >= a.gamma * a.group) return;
+    if (cta >= a.gamma) return;
 
-    const uint32_t e = cta / a.group, m = cta % a.group;
+    // CTA e: the rank's top-16 of row e's lists, then the cross-rank exchange
+    const uint32_t e = cta;
     const uint32_t epoch = sm.epoch, half = epoch & 1u, tag = exchange_tag(epoch);
-    {
-        const uint4* src = reinterpret_cast<const uint4*>(a.y + static_cast<uint64_t>(e + 1) * a.hidden);
-        uint4* dst = reinterpret_cast<uint4*>(sm.yrow);
-        for (uint32_t i = t; i < a.hidden / 8; i += kThreads)
-            dst[i] = src[i];
-    }
     if (t == 0) {
         const uint32_t target = (epoch + 1) * ctas;
         bounded_spin([&] { return reached(ptx::ld_relaxed_b32(a.state + kStCtas), target); },
@@ -980,34 +770,7 @@ __device__ __forceinline__ void head_post(const PostArgs& a
     }
     __syncthreads();
     survivors(a, e, ctas, sm);
-    // this CTA's share of the rescoring: items m, m + group, .. of [survivors | W_P rows], one warp per item
-    const uint32_t n = sm.n, items = n + a.hproj;
-    for (uint32_t i = m + a.group * warp; i < items; i += a.group * (kThreads / 32)) {
-        const bool sv = i < n;
-        const uint32_t id = sv ? key_id(sm.surv[i]) : 0;
-        const uint32_t row = sv ? id - a.rank * a.vocab_rank : a.vocab_rank + (i - n);
-        const float d = warp_dot(a.wb + static_cast<uint64_t>(row) * a.hidden, sm.yrow, a.hidden, lane);
-        const __nv_bfloat16 h = __float2bfloat16_rn(d);
-        if (lane == 0) {
-            if (sv)
-                a.resc[e * kMaxSurv + i] = make_key(__bfloat16_as_ushort(h), id);
-            else
-                a.hloc[e * a.hproj + (i - n)] = h;
-        }
-    }
-    __syncthreads();
-    if (t == 0) {
-        sm.last = ptx::atomic_add_rel_b32(a.state + kStGroup + e, 1u) + 1 == (epoch + 1) * a.group;
-        if (sm.last) ::ptx::fence_acquire_gpu();
-    }
-    __syncthreads();
-    if (!sm.last) return;
-
-    // the group's last CTA: the rank's top-16 of the survivors' exact keys, then the cross-rank exchange
-    for (uint32_t i = t; i < n; i += kThreads)
-        sm.surv[i] = __ldcg(a.resc + e * kMaxSurv + i);
-    __syncthreads();
-    select16(sm.surv, n, sm.mine);
+    select16(sm.surv, sm.n, sm.mine);
     {
         const uint32_t q = t / kInboxWords, w = t % kInboxWords;
         uint64_t word;
@@ -1132,8 +895,9 @@ __device__ __forceinline__ void head_post(const PostArgs& a
 
 template <uint32_t kStages, uint32_t kPack, bool kEvictFirst>
 __launch_bounds__(256, 1) __global__
-    void draft_head(const __grid_constant__ HeadArgs args, const __grid_constant__ CUtensorMap tmap_w,
-                    const __grid_constant__ CUtensorMap tmap_x, const __grid_constant__ PostArgs post
+    void draft_head(const __grid_constant__ DensePersistArgs args, const __grid_constant__ CUtensorMap tmap_w,
+                    const __grid_constant__ CUtensorMap tmap_x, const __grid_constant__ ListSink::Args sink,
+                    const __grid_constant__ PostArgs post
 #if MK_DFLASH_TREE
                     ,
                     const __grid_constant__ tree::TreeArgs tree
@@ -1143,7 +907,7 @@ __launch_bounds__(256, 1) __global__
                     const __grid_constant__ sample::WalkArgs walk
 #endif
     ) {
-    head_body<kStages, kPack, kEvictFirst>(args, tmap_w, tmap_x);
+    dense_persist_body<kRows, kStages, kPack, kEvictFirst, ListSink>(args, tmap_w, tmap_x, sink);
 #if MK_DFLASH_TREE
     head_post(post, tree);
 #elif MK_DFLASH_SAMPLE

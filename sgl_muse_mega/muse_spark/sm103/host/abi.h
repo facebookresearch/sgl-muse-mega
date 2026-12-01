@@ -470,7 +470,6 @@ typedef struct MkDflashLayerBind {
     int64_t rank;
     int64_t phase_offset;  // the draft layer's index: its planes' phase offset
     uint64_t diag;         // host-pinned u64 [8] hang record (kernels/dflash/layer.cu), or 0
-    uint64_t xq;           // the last layer: e4m3 [B - 1][hidden], y rows 1 .. B - 1 for the draft head
     // an attention image's attention (MkDflashLayerConstants.has_attn); the combine writes gemm_x[0] (x_attn) and
     // counts attn_x_ready, which o_proj's gate (gemm_gate[0], combine_ctas arrivals) waits for
     uint64_t attn_q;  // bf16 [B][1024]: this layer's q rows (the previous launch's qkv), attn_q_stride bytes apart
@@ -492,30 +491,25 @@ int mk_dflash_layer_bind(MkModule* module, const MkDflashLayerBind* bind, MkLaun
 
 // ---- DFlash2: the draft head (libmk_dflash_draft_head.so) ----
 
-// kernels/dflash/head.cu: an e4m3 pre-score of the vocab shard, exact rescoring of its survivors, then the cross-rank
-// exchange, the selector lattice and walk.
+// kernels/dflash/head.cu: the bf16 lm_head over the vocab shard with per-CTA top-16 lists, then the rank's merge, the
+// cross-rank exchange, the selector lattice and walk.
 typedef struct MkDflashDraftHeadBind {
-    uint64_t wq;       // e4m3 [vocab_rank][hidden]: the vocab shard, one scale per row
-    uint64_t w_scale;  // f32 [vocab_rank]
-    uint64_t wb;       // bf16 [vocab_rank + hproj][hidden]: the vocab shard, then the W_P shard
-    uint64_t y;        // bf16 [>= gamma + 1][hidden]: the block's final rows (rows 1 .. gamma are read)
-    uint64_t xq;  // e4m3 [gamma][hidden]: y rows 1 .. gamma, written by the last draft layer (MkDflashLayerBind xq)
+    uint64_t wb;  // bf16 [vocab_rank + hproj][hidden]: the vocab shard, then the W_P shard
+    uint64_t y;   // bf16 [>= gamma + 1][hidden]: the block's final rows (rows 1 .. gamma are read)
     int64_t hidden;
     int64_t vocab_rank;
     int64_t hproj;
-    int64_t n_pad;  // the fp8 shard's padded rows (64-row blocks)
+    int64_t n_pad;  // the shard's and the band's padded rows (64-row blocks)
     int64_t grid;
     int64_t rank;
     int64_t ranks;
     int64_t gamma;
-    int64_t ksurv;           // survivors cover the rank's pre-score top-ksurv (16 .. 64)
     uint64_t inbox_peer[8];  // every rank's inbox (symmetric), u64 [2][ranks][16][16 + hproj / 2]
     uint64_t pred_codebook;
     uint64_t succ_codebook;
     uint64_t words;
     uint64_t state;  // u32 [mk_dflash_draft_head_state_words()], zeroed once
     uint64_t part;   // u64 [grid][16][16]
-    uint64_t resc;   // u64 [16][mk_dflash_draft_head_max_survivors()]
     uint64_t hloc;   // bf16 [16][hproj]
     uint64_t cand;
     uint64_t unary;
@@ -540,7 +534,6 @@ typedef struct MkDflashDraftHeadBind {
     uint64_t walk_path;  // i32 [gamma] the candidate index each slot drew
 } MkDflashDraftHeadBind;
 int64_t mk_dflash_draft_head_state_words(void);
-int64_t mk_dflash_draft_head_max_survivors(void);
 int mk_dflash_draft_head_bind(MkModule* module, const MkDflashDraftHeadBind* bind, MkLaunch** out);
 
 // ---- DFlash2: verify_accept, the verify's lm_head + the greedy accept (libmk_dflash_verify_accept.so) ----

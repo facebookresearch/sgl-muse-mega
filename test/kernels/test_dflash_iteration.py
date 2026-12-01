@@ -16,9 +16,11 @@ the verify with verify_accept; at B = 8 the verify on the 8-row images):
     layers   every draft layer of every iteration vs the reference layer fed the kernel's input to it (its normed
              input and residual, the kernel's KV history and context rows): r' and h, the unit band (layer 0: its own,
              LAYER0_BAND)
-    head     where every global candidate survived some rank's e4m3 pre-score, the head's candidates = the exact
-             top-16 of the bf16 logits in the rescoring's order (reference.dflash2.exact_logits over every rank's
-             shard), and its unary = their softcap
+    head     the head's candidates = the top-16 (ties to the lower id) of bf16 of the fp64 logits over every rank's
+             shard, position by position within two bf16 steps (an fp32 accumulation may round a logit one step the
+             other way; the slots bitwise equal are counted), its unary = their softcap within one step, and every
+             rank's W_P y = its fp64 dot within one bf16 step plus 2^-14 of the dot's absolute sum (fp32 accumulation
+             over 8192 terms; a near-cancelling dot has few bits of its own)
     tokens   the head rerun on the kernel's own values: the fp64 lattice of its own candidates / unary / W_P y = its
              scores, the walk of its scores = its drafts (bitwise). The whole head rerun in fp64 on the kernel's y is
              counted (a top-16 boundary or walk step within an ulp may round the other way)
@@ -228,7 +230,6 @@ def record(cx: iteration.Context, it: iteration.Iteration, words_in, caps_in) ->
         ids=cx.bufs.ids.cpu(),
         top1=it.accept_buf.top1[:b].cpu(),
         words=it.words.cpu(),
-        resc=it.draft_head.resc.cpu(),
     )
 
 
@@ -310,8 +311,6 @@ def run(
         words_in, caps_in = it.words.cpu(), caps_now(cx, it.b)
         pre = None
         if graphs is None:
-            with torch.cuda.stream(cx.main):
-                it.draft_head.resc.zero_()  # the head check's survivor lists (the head writes each row's first n)
             launches = it.launches("iter", padded)
             if it.tree:  # the window's rows before tree_compact, its last launch
                 for launch in launches[:-1]:
@@ -569,37 +568,62 @@ def tree_checks(
     }
 
 
+def fp64_dot(w: torch.Tensor, y: torch.Tensor, chunk: int = 4096) -> torch.Tensor:
+    """The fp64 dots of every row of ``w`` [n, H] with each row of ``y`` [g, H]: fp64 [g, n] on the CPU."""
+    yd = y.to(w.device).double()
+    return torch.cat(
+        [(yd @ w[c : c + chunk].double().T).cpu() for c in range(0, w.shape[0], chunk)],
+        1,
+    )
+
+
+def bf16_step(x: torch.Tensor) -> torch.Tensor:
+    """One bf16 step (8 significant bits) at the magnitude of each value of ``x``."""
+    return torch.ldexp(
+        torch.ones_like(x), torch.frexp(x.abs().clamp_min(2.0**-126)).exponent - 8
+    )
+
+
 def draft_head_check(
     cx: iteration.Context, it: iteration.Iteration, eager: dict, comm
 ) -> dict:
-    """The draft head's candidates per iteration (module docstring, head): the exact bf16 logits of every rank's
-    shard in the rescoring's order, gathered, and their top-16 (ties to the lower id); where each of those 16 survived
-    on some rank (the survivor keys of an eager run, zeroed before each iteration), the head's candidates = them and its
-    unary = their softcap."""
-    cfg, dcfg, b = cx.cfg, cx.dcfg, it.b
-    w = cx.hw[: cfg.vocab_rank]
+    """The draft head per iteration (module docstring, head) against the fp64 logits of every rank's shard, gathered,
+    and the fp64 W_P y of this rank's band."""
+    cfg, dcfg, b, s = cx.cfg, cx.dcfg, it.b, cx.shape[it.b]
+    w, wp = cx.hw[: cfg.vocab_rank], cx.hw[cfg.vocab_rank : s.shard_cols]
+    band = slice(cx.rank * s.hproj, (cx.rank + 1) * s.hproj)
+    ids = torch.arange(cfg.vocab)
     per = []
     for rec in eager["recs"]:
-        mine = R.exact_logits(w, rec["y"][1:].to(w.device)).cpu()
-        vals = comm.all_gather(mine, 1).float()
-        resc = comm.all_gather(rec["resc"][None], 0)
+        y = rec["y"][1:b]
+        exact = comm.all_gather(fp64_dot(w, y), 1)
+        _, tid = R.topk_low_id(exact.to(BF16).float(), ids.expand_as(exact), dcfg.top_k)
         cand = rec["cand"].long()
-        tv, tid = R.topk_low_id(
-            vals, torch.arange(cfg.vocab).expand_as(vals), dcfg.top_k
-        )
-        alive = R.survived(resc[:, : b - 1], tid)
+        got, ref = exact.gather(1, cand), exact.gather(1, tid)
+        pos = (got - ref).abs() / bf16_step(torch.maximum(got.abs(), ref.abs()))
         du = (
-            (R.softcap(tv, dcfg.output_multiplier, dcfg.softcap) - rec["unary"])
-            .abs()
-            .amax(1)
+            R.softcap(got.to(BF16).float(), dcfg.output_multiplier, dcfg.softcap)
+            - rec["unary"]
+        ).abs()
+        du_bound = (
+            dcfg.output_multiplier * bf16_step(got).float() + 1e-6
+        )  # + CPU tanh vs CUDA tanhf
+        hp = fp64_dot(wp, y)
+        bound = bf16_step(hp) + fp64_dot(wp.abs(), y.abs()) * 2.0**-14
+        dh = (rec["hhat"][:, band].double() - hp).abs() / bound
+        worst = comm.all_gather(torch.tensor([float(dh.max())], dtype=torch.float64), 0)
+        per.append(
+            dict(
+                slots=b - 1,
+                bitwise=int((cand == tid).all(1).sum()),
+                pos_steps_max=float(pos.max()),
+                unary_ok=bool((du <= du_bound).all()),
+                hhat_bound_frac=float(worst.max()),
+                ok=bool(pos.max() <= 2)
+                and bool((du <= du_bound).all())
+                and bool(worst.max() <= 1),
+            )
         )
-        ok = [
-            bool(torch.equal(cand[e], tid[e]))
-            and float(du[e]) <= 1e-6  # CPU tanh vs CUDA tanhf
-            for e in range(b - 1)
-            if alive[e]
-        ]
-        per.append(dict(survived=int(alive.sum()), slots=b - 1, ok=all(ok)))
     return dict(ok=all(g["ok"] for g in per), per_iteration=per)
 
 
@@ -991,8 +1015,10 @@ def reference_lines(b: int, g: dict) -> list[str]:
     f = its[worst]["forced"]
     fails = [i for i, it in enumerate(its) if not it["y_end_to_end"]["ok"]]
     ring = ref["ring_end_to_end"]
-    alive = sum(x["survived"] for x in sc["per_iteration"])
+    bitwise = sum(x["bitwise"] for x in sc["per_iteration"])
     slots = sum(x["slots"] for x in sc["per_iteration"])
+    pos_max = max((x["pos_steps_max"] for x in sc["per_iteration"]), default=0.0)
+    hhat_max = max((x["hhat_bound_frac"] for x in sc["per_iteration"]), default=0.0)
     if "tree" in its[0]:
         tr = g["rows"]
         head = (
@@ -1014,7 +1040,8 @@ def reference_lines(b: int, g: dict) -> list[str]:
         f"b{b} reference {'PASS' if ref['ok'] and st['ok'] and sc['ok'] else 'FAIL'}: units worst rel"
         f" {worst_stage[0]:.2e} ({worst_stage[1]}), entry resid equal {st['worst']['entry_resid_equal']['ok']}; layers"
         f" worst rel {max(layer)[0]:.2e} (iteration {max(layer)[1]}, layer {max(layer)[2]}); head {sc['ok']}"
-        f" ({alive}/{slots} slots survived); {head}",
+        f" ({bitwise}/{slots} slots bitwise the fp64 reference's top-16, worst {pos_max:.2f} bf16 steps; W_P y worst"
+        f" {hhat_max:.2f} of its bound); {head}",
         f"b{b} end to end (recorded): y within the order band at {n - len(fails)}/{n} (outside: {fails}); worst rel"
         f" {rel:.2e} at iteration {worst} (order spread {its[worst]['y_end_to_end']['orders_rel_max']:.2e}); forced from"
         f" layer 0..4 there: {[round(x, 4) for x in f['y_rel']]}; ring within the order band"

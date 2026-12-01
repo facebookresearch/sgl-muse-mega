@@ -1067,10 +1067,6 @@ def bind_fields(c, fakes, world: str = "tp8") -> dict:
         3,
         fakes(),
     )
-    if (
-        c.has_attn and not c.qkv
-    ):  # the last layer: its final norm writes the draft head's xq rows
-        v["xq"] = fakes()
     return v
 
 
